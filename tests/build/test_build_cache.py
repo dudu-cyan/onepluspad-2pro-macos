@@ -658,6 +658,19 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertTrue(valid('erhai-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
         self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
 
+    def test_release_boot_args_leave_the_debug_channel_to_the_boot_menu(self):
+        # XNU takes the first value of an argument: one in BOOT.BIN would win over the menu's.
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
+        debug = runpy.run_path(str(REPO / 'boot/menu/config.py'))['DEBUG_ARGS'].split()
+        keys = {token.split('=', 1)[0] for token in debug}
+        with tempfile.TemporaryDirectory() as tmp:
+            for data, reset_after in ((True, 0), (True, 300), (False, 300)):
+                with self.subTest(data=data, reset_after=reset_after):
+                    release = build_mod['boot_arguments'](Path(tmp), data, False, reset_after).split()
+                    self.assertFalse([t for t in release if t.split('=', 1)[0] in keys])
+                    development = build_mod['boot_arguments'](Path(tmp), data, True, reset_after).split()
+                    self.assertEqual([t for t in development if t.split('=', 1)[0] in keys], debug)
+
     def test_drivers_py_drops_removed_legacy_cli_and_groups(self):
         source = (REPO / 'tools/build-support/drivers.py').read_text()
         for removed in ('--gpu-only', '--storage-only', '--sdk-headers-only', '--persistent-data',
@@ -804,7 +817,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
-        self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
+        self.assertNotIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-bt-probe', util['BINARIES'])
@@ -820,8 +833,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.m',
             'userland/thermald/build.py',
-            'userland/menubar/main.m',
-            'userland/menubar/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',
@@ -851,6 +862,22 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         source = repo / 'drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m'
         source.write_text(source.read_text() + '\n')
         self.assertNotEqual(rot['version'](), r0)
+
+    def test_wifi_firmware_of_each_model(self):
+        wifi = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
+        base = {f['name']: f for f in wifi['firmware']()}
+        self.assertEqual(wifi['firmware']('opd2409'), wifi['firmware']())
+        own = {f['name']: f for f in wifi['firmware']('opd2415')}
+        self.assertEqual(own['bdwlan.elf']['path'], 'opd2415/bdwlan.elf')
+        self.assertNotEqual(own['bdwlan.elf']['sha256'], base['bdwlan.elf']['sha256'])
+        self.assertEqual({n: f for n, f in own.items() if n != 'bdwlan.elf'},
+                         {n: f for n, f in base.items() if n != 'bdwlan.elf'})
+        for model in (None, 'opd2415'):
+            root = self.root / f'wifi-{model}'
+            wifi['place_firmware'](root, model)
+            for f in wifi['firmware'](model):
+                data = (root / 'Library/Firmware/WCN7860' / f['name']).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), f['sha256'])
 
     def test_project_identity_version_is_date_stable(self):
         identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
@@ -973,6 +1000,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u32'], {'installed-os': 0})
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
+
+        adsp_board = self.root / 'adsp.toml'
+        adsp_board.write_text(orig_board.replace('image_size = 0x05080000', 'image_size = 0x05100000'))
+        self.assertNotEqual(build_mod['firmware_version'](False, adsp_board), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True, adsp_board), fw0_esp)
+        memory = runpy.run_path(str(repo / 'tools/erhai-memory.py'))
+        header = memory['render_board_reserved_header'](tomllib.loads(adsp_board.read_text()))
+        self.assertIn('{0x9ee00000ULL, 0xa3f00000ULL}', header)
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)
